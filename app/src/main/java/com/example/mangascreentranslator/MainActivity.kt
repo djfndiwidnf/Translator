@@ -37,9 +37,9 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@registerForActivityResult
-        modelFileStatusText.text = "모델 파일 복사 중... (잠시만 기다려주세요)"
+        modelFileStatusText.text = "모델 파일 복사 중... (10~20초 소요, 창을 닫지 마세요)"
         lifecycleScope.launch(Dispatchers.IO) {
-            val fileName = getFileName(uri) ?: "local_model.bin"
+            val fileName = getFileName(uri) ?: "local_model.task"
             val destFile = File(getExternalFilesDir(null), fileName)
             contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(destFile).use { output ->
@@ -70,7 +70,7 @@ class MainActivity : AppCompatActivity() {
             }
             moveTaskToBack(true)
         } else {
-            Toast.makeText(this, "화면 캡처 권한이 필요합니다.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "화면 캡처 권한이 취소되었습니다.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -108,11 +108,11 @@ class MainActivity : AppCompatActivity() {
         }
         val savedModel = prefs.getString("local_model_file", null)
         modelFileStatusText = TextView(this).apply {
-            text = if (savedModel != null) "준비된 모델: $savedModel" else "등록된 모델 없음 (.bin / .task 파일 선택 필요)"
+            text = if (savedModel != null) "준비된 모델: $savedModel" else "등록된 모델 없음 (.task / .bin 파일 선택 필요)"
             setPadding(0, 0, 0, 16)
         }
         val pickModelBtn = Button(this).apply {
-            text = "폰 저장소에서 로컬 모델(.bin/.task) 불러오기"
+            text = "폰 저장소에서 로컬 모델(.task/.bin) 불러오기"
             setOnClickListener { modelPickerLauncher.launch(arrayOf("*/*")) }
         }
         offlineContainer.addView(modelFileStatusText)
@@ -159,7 +159,7 @@ class MainActivity : AppCompatActivity() {
             offlineContainer.visibility = View.VISIBLE
             apiContainer.visibility = View.GONE
         } else {
-            modeStatusText.text = "현재 모드: 클라우드 API 모드 (초고속·고품질)"
+            modeStatusText.text = "현재 모드: 클라우드 API 모드"
             offlineContainer.visibility = View.GONE
             apiContainer.visibility = View.VISIBLE
         }
@@ -175,15 +175,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkPermissionsAndStart() {
         saveCurrentSettings()
+
+        // 1. 다른 앱 위에 표시 권한 체크
         if (!Settings.canDrawOverlays(this)) {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")
             )
             startActivity(intent)
-            Toast.makeText(this, "'다른 앱 위에 표시' 권한을 먼저 허용해주세요.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "'다른 앱 위에 표시' 권한을 허용해주세요.", Toast.LENGTH_LONG).show()
             return
         }
+
+        // 2. 모델 파일 또는 API 키 누락 사전 체크
+        val isOffline = !modeSwitch.isChecked
+        if (isOffline) {
+            val modelName = prefs.getString("local_model_file", "") ?: ""
+            val modelFile = File(getExternalFilesDir(null), modelName)
+            if (modelName.isBlank() || !modelFile.exists()) {
+                Toast.makeText(this, "먼저 오프라인 모델(.task/.bin) 파일을 불러와주세요.", Toast.LENGTH_LONG).show()
+                return
+            }
+        } else {
+            if (apiKeyInput.text.toString().trim().isBlank()) {
+                Toast.makeText(this, "Claude API 키를 먼저 입력해주세요.", Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+
+        // 3. 화면 캡처 권한 요청
         captureLauncher.launch(projectionManager.createScreenCaptureIntent())
     }
 
