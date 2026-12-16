@@ -3,6 +3,7 @@ package com.example.mangascreentranslator
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -10,12 +11,15 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -36,11 +40,14 @@ class ScreenTranslateService : Service() {
     private var imageReader: ImageReader? = null
 
     private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
 
     private var screenWidth = 0
     private var screenHeight = 0
     private var screenDensity = 0
+    private var isOverlayAdded = false
+    private var isEngineReady = false
 
     override fun onCreate() {
         super.onCreate()
@@ -50,27 +57,7 @@ class ScreenTranslateService : Service() {
         screenHeight = metrics.heightPixels
         screenDensity = metrics.densityDpi
 
-        initTranslatorEngine()
-        startForegroundNotification()
-        setupOverlayViews()
-    }
-
-    private fun initTranslatorEngine() {
-        val prefs = getSharedPreferences("mst_prefs", Context.MODE_PRIVATE)
-        val useOffline = prefs.getBoolean("use_offline", true)
-        val modelFileName = prefs.getString("local_model_file", "") ?: ""
-        val apiKey = prefs.getString("api_key", "") ?: ""
-
-        translatorEngine = MangaTranslatorEngine(this).apply {
-            currentMode = if (useOffline) EngineMode.OFFLINE_LOCAL_MODEL else EngineMode.CLOUD_CLAUDE_API
-            claudeApiKey = apiKey
-        }
-
-        if (useOffline && modelFileName.isNotBlank()) {
-            serviceScope.launch {
-                translatorEngine.initOfflineModel(modelFileName)
-            }
-        }
+        translatorEngine = MangaTranslatorEngine(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -83,11 +70,61 @@ class ScreenTranslateService : Service() {
         }
         if (data == null) return START_NOT_STICKY
 
+        // 1. Android 14+ 포그라운드 서비스 타입 명시 실행
+        startForegroundNotification()
+
+        // 2. 오버레이 및 플로팅 버튼 즉시 생성
+        if (!isOverlayAdded) {
+            setupOverlayViews()
+            isOverlayAdded = true
+        }
+
+        // 3. 번역 엔진 초기화 (오프라인 모델 로딩 또는 API 키 세팅)
+        initTranslatorEngine()
+
+        // 4. MediaProjection 초기화 (Android 14+ 필수 콜백 등록 포함)
         val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+        mediaProjection?.stop()
+        mediaProjection = projectionManager.getMediaProjection(resultCode, data)?.apply {
+            registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    mainHandler.post {
+                        stopSelf()
+                    }
+                }
+            }, mainHandler)
+        }
 
         setupVirtualDisplay()
         return START_STICKY
+    }
+
+    private fun initTranslatorEngine() {
+        val prefs = getSharedPreferences("mst_prefs", Context.MODE_PRIVATE)
+        val useOffline = prefs.getBoolean("use_offline", true)
+        val modelFileName = prefs.getString("local_model_file", "") ?: ""
+        val apiKey = prefs.getString("api_key", "") ?: ""
+
+        translatorEngine.currentMode = if (useOffline) EngineMode.OFFLINE_LOCAL_MODEL else EngineMode.CLOUD_CLAUDE_API
+        translatorEngine.claudeApiKey = apiKey
+
+        if (useOffline) {
+            isEngineReady = false
+            floatingButton.text = "로딩.."
+            serviceScope.launch {
+                val success = translatorEngine.initOfflineModel(modelFileName)
+                withContext(Dispatchers.Main) {
+                    isEngineReady = success
+                    floatingButton.text = if (success) "번역" else "모델없음"
+                    if (!success) {
+                        Toast.makeText(this@ScreenTranslateService, "오프라인 모델 파일을 먼저 불러와주세요.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        } else {
+            isEngineReady = apiKey.isNotBlank()
+            floatingButton.text = if (isEngineReady) "번역" else "키없음"
+        }
     }
 
     private fun setupOverlayViews() {
@@ -103,7 +140,7 @@ class ScreenTranslateService : Service() {
 
         floatingButton = Button(this).apply {
             text = "번역"
-            alpha = 0.85f
+            alpha = 0.92f
         }
 
         val btnParams = WindowManager.LayoutParams(
@@ -140,8 +177,8 @@ class ScreenTranslateService : Service() {
                         val dy = (event.rawY - initialTouchY).toInt()
                         if (abs(dx) > 10 || abs(dy) > 10) {
                             isDragging = true
-                            btnParams.x = initialX + dx
-                            btnParams.y = initialY + dy
+                            btnParams.x = (initialX + dx).coerceIn(0, screenWidth - 150)
+                            btnParams.y = (initialY + dy).coerceIn(0, screenHeight - 150)
                             windowManager.updateViewLayout(floatingButton, btnParams)
                         }
                         return true
@@ -159,6 +196,7 @@ class ScreenTranslateService : Service() {
 
         floatingButton.setOnLongClickListener {
             overlayView.clear()
+            Toast.makeText(this, "번역 오버레이 지움", Toast.LENGTH_SHORT).show()
             true
         }
 
@@ -166,10 +204,14 @@ class ScreenTranslateService : Service() {
     }
 
     private fun triggerTranslation() {
+        if (!isEngineReady) {
+            Toast.makeText(this, "모델 로딩 중이거나 설정(모델/API키)이 완료되지 않았습니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
         floatingButton.text = "..."
         overlayView.clear()
         serviceScope.launch {
-            delay(140)
+            delay(180)
             captureAndTranslate()
             withContext(Dispatchers.Main) {
                 floatingButton.text = "번역"
@@ -178,17 +220,26 @@ class ScreenTranslateService : Service() {
     }
 
     private fun setupVirtualDisplay() {
-        imageReader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2)
+        virtualDisplay?.release()
+        imageReader?.close()
+        imageReader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 3)
         virtualDisplay = mediaProjection?.createVirtualDisplay(
             "MangaScreenCapture",
             screenWidth, screenHeight, screenDensity,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface, null, null
+            imageReader?.surface, null, mainHandler
         )
     }
 
     private suspend fun captureAndTranslate() {
-        val image = imageReader?.acquireLatestImage() ?: return
+        val image = imageReader?.acquireLatestImage() ?: imageReader?.acquireNextImage()
+        if (image == null) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@ScreenTranslateService, "화면을 한 번 터치한 뒤 다시 눌러주세요.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
         val planes = image.planes
         val buffer = planes[0].buffer
         val pixelStride = planes[0].pixelStride
@@ -212,7 +263,12 @@ class ScreenTranslateService : Service() {
             val validBlocks = visionText.textBlocks.filter {
                 it.boundingBox != null && it.text.isNotBlank()
             }
-            if (validBlocks.isEmpty()) return
+            if (validBlocks.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@ScreenTranslateService, "인식된 일본어 글자가 없습니다.", Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
 
             val rawTexts = validBlocks.map { it.text.replace("\n", " ").trim() }
             val translatedTexts = translatorEngine.translateBatch(rawTexts)
@@ -229,6 +285,10 @@ class ScreenTranslateService : Service() {
                 )
             }
             overlayView.updateTranslations(translatedBlocks)
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@ScreenTranslateService, "번역 오류: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
         } finally {
             croppedBitmap.recycle()
             bitmap.recycle()
@@ -257,7 +317,11 @@ class ScreenTranslateService : Service() {
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .build()
 
-        startForeground(1001, notification)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1001, notification)
+        }
     }
 
     override fun onDestroy() {
@@ -266,8 +330,12 @@ class ScreenTranslateService : Service() {
         translatorEngine.release()
         virtualDisplay?.release()
         mediaProjection?.stop()
-        if (::overlayView.isInitialized) windowManager.removeView(overlayView)
-        if (::floatingButton.isInitialized) windowManager.removeView(floatingButton)
+        if (isOverlayAdded) {
+            try {
+                windowManager.removeView(overlayView)
+                windowManager.removeView(floatingButton)
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
